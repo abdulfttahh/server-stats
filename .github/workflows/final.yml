@@ -1,0 +1,150 @@
+name: DevOps CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: devops-demo
+  EKS_CLUSTER_NAME: my-cluster
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+
+  ci-cd:
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      ###################################################
+      # Checkout
+      ###################################################
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      ###################################################
+      # Setup Node
+      ###################################################
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      ###################################################
+      # Install Dependencies
+      ###################################################
+      - name: Install Packages
+        run: npm install
+
+      ###################################################
+      # Run Tests
+      ###################################################
+      - name: Run Tests
+        run: npm test
+
+      ###################################################
+      # SonarQube Scan
+      ###################################################
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      ###################################################
+      # Trivy Scan
+      ###################################################
+      - name: Run Trivy Scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+
+      ###################################################
+      # AWS Login
+      ###################################################
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      ###################################################
+      # Login to Amazon ECR
+      ###################################################
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      ###################################################
+      # Docker Build
+      ###################################################
+      - name: Build Docker Image
+        run: |
+          docker build -t $ECR_REPOSITORY:$IMAGE_TAG .
+
+      ###################################################
+      # Tag Docker Image
+      ###################################################
+      - name: Tag Image
+        run: |
+          docker tag \
+          $ECR_REPOSITORY:$IMAGE_TAG \
+          ${{ steps.login-ecr.outputs.registry }}/$ECR_REPOSITORY:$IMAGE_TAG
+
+      ###################################################
+      # Push Image to Amazon ECR
+      ###################################################
+      - name: Push Image
+        run: |
+          docker push \
+          ${{ steps.login-ecr.outputs.registry }}/$ECR_REPOSITORY:$IMAGE_TAG
+
+      ###################################################
+      # Configure kubectl
+      ###################################################
+      - name: Configure kubectl
+        run: |
+          aws eks update-kubeconfig \
+          --region $AWS_REGION \
+          --name $EKS_CLUSTER_NAME
+
+      ###################################################
+      # Update Deployment Image
+      ###################################################
+      - name: Update Kubernetes Image
+        run: |
+          kubectl set image deployment/devops-app \
+          app=${{ steps.login-ecr.outputs.registry }}/$ECR_REPOSITORY:$IMAGE_TAG
+
+      ###################################################
+      # Wait Rollout
+      ###################################################
+      - name: Wait Deployment
+        run: |
+          kubectl rollout status deployment/devops-app
+
+      ###################################################
+      # Smoke Test
+      ###################################################
+      - name: Smoke Test
+        run: |
+          kubectl get pods
+          kubectl get svc
+
+      ###################################################
+      # Slack Notification
+      ###################################################
+      - name: Slack Notification
+        uses: slackapi/slack-github-action@v1.27.0
+        with:
+          payload: |
+            {
+              "text":"✅ Deployment Successful to Amazon EKS"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK }}
